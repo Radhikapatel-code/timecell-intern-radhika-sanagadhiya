@@ -1,0 +1,11 @@
+{
+    "total_value_inr": 15000000,
+    "monthly_expenses_inr": 100000,
+    "assets": [
+        {"name": "RELIANCE", "allocation_pct": 25, "expected_crash_pct": -35},
+        {"name": "BTC",      "allocation_pct": 20, "expected_crash_pct": -80},
+        {"name": "GOLD",     "allocation_pct": 20, "expected_crash_pct": -15},
+        {"name": "FD",       "allocation_pct": 25, "expected_crash_pct":  0},
+        {"name": "CASH",     "allocation_pct": 10, "expected_crash_pct":  0}
+    ]
+}

@@ -1,0 +1,17 @@
+# Timecell Intern Technical Test — Python Dependencies
+# Install with: pip install -r requirements.txt
+# Python 3.10+ required
+
+# Task 02 — Live Market Data Fetch
+yfinance>=0.2.40           # Yahoo Finance: stocks, indices (NIFTY50, GOLD)
+requests>=2.31.0           # CoinGecko API: cryptocurrency prices
+
+# Task 03 & 04 — AI-Powered Features
+google-genai>=1.0.0        # Gemini API SDK (new; replaces deprecated google-generativeai)
+
+# Shared utility
+python-dotenv>=1.0.0       # Load GEMINI_API_KEY from .env file
+
+# Testing
+pytest>=8.0.0
+pandas>=2.0.0              # Required for yfinance mock tests
