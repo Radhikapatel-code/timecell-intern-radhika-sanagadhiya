@@ -19,5 +19,3 @@ Thumbs.db
 
 # PDF (don't push the test document)
 *.pdf
-
-.early.coverage

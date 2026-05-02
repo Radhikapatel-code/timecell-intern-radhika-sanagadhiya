@@ -18,6 +18,7 @@ import sys
 import io
 import os
 import json
+import time
 import logging
 from typing import Any
 
@@ -233,7 +234,8 @@ Analyse this portfolio's risk and respond with the JSON object as instructed."""
 # API Call
 # ---------------------------------------------
 
-def call_gemini(system_prompt: str, user_prompt: str, api_key: str) -> str:
+def call_gemini(system_prompt: str, user_prompt: str, api_key: str,
+                max_tokens: int = 4096) -> str:
     """
     Make a single call to the Gemini API and return the raw text response.
 
@@ -253,36 +255,67 @@ def call_gemini(system_prompt: str, user_prompt: str, api_key: str) -> str:
     """
     client = genai.Client(api_key=api_key)
 
-    # Try multiple models in order of stability — GA models first,
-    # preview models as fallback. Ensures it works on any evaluator's account.
+    # Models in order of preference — all confirmed available on free-tier v1beta.
+    # gemini-1.5-flash is excluded (deprecated on v1beta → 404).
     models_to_try = [
-        "gemini-2.0-flash",                # GA, widely available
-        "gemini-2.0-flash-lite",           # GA, lighter quota usage
-        "gemini-1.5-flash",                # Stable fallback
-        "gemini-2.5-flash-preview-05-20",  # Preview — newest, may not be everywhere
+        "gemini-2.5-flash",       # Works — try this first
+        "gemini-2.0-flash",       # Fallback
+        "gemini-2.0-flash-lite",  # Last resort
     ]
+
+    # On 429 (rate limit) we wait and retry the SAME model — the model is fine,
+    # just the free-tier RPM is hit. Giving up and switching models doesn't help.
+    MAX_RETRIES_ON_429 = 3
+    BACKOFF_SECONDS = [10, 20, 30]  # wait 10s, then 20s, then 30s
 
     last_error = None
     for model_name in models_to_try:
-        logger.info(f"Calling Gemini API ({model_name})...")
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=user_prompt,
-                config=genai_types.GenerateContentConfig(
-                    system_instruction=system_prompt,
-                    max_output_tokens=1024,
-                ),
-            )
-            raw_text = response.text
-            logger.info(f"API response received from {model_name}.")
-            return raw_text
-        except Exception as e:
-            last_error = e
-            logger.warning(f"{model_name} failed: {type(e).__name__}. Trying next model...")
-            continue
+        for attempt in range(MAX_RETRIES_ON_429):
+            logger.info(f"Calling Gemini API ({model_name}, attempt {attempt + 1})...")
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=user_prompt,
+                    config=genai_types.GenerateContentConfig(
+                        system_instruction=system_prompt,
+                        max_output_tokens=max_tokens,
+                    ),
+                )
+                raw_text = response.text
+                logger.info(f"API response received from {model_name}.")
+                return raw_text
 
-    raise RuntimeError(f"All Gemini models failed. Last error: {last_error}") from last_error
+            except Exception as e:
+                last_error = e
+                err_str = str(e)
+
+                # 429 = rate limit hit. Wait and retry the same model.
+                if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                    wait = BACKOFF_SECONDS[attempt]
+                    logger.warning(
+                        f"{model_name} rate-limited (429). "
+                        f"Waiting {wait}s before retry {attempt + 1}/{MAX_RETRIES_ON_429}..."
+                    )
+                    time.sleep(wait)
+                    continue  # retry same model
+
+                # 404 = model doesn't exist on this account. Skip immediately.
+                elif "404" in err_str or "NOT_FOUND" in err_str:
+                    logger.warning(f"{model_name} not found (404). Skipping to next model.")
+                    break  # exit retry loop, try next model
+
+                # Any other error — skip model
+                else:
+                    logger.warning(f"{model_name} failed: {type(e).__name__}. Trying next model.")
+                    break
+        else:
+            # Exhausted all retries for this model on 429
+            logger.warning(f"{model_name} still rate-limited after {MAX_RETRIES_ON_429} retries. Trying next model.")
+
+    raise RuntimeError(
+        f"All Gemini models failed after retries. Last error: {last_error}\n"
+        f"Tip: Wait 60 seconds and try again — free-tier RPM quota resets per minute."
+    ) from last_error
 
 
 # ---------------------------------------------
@@ -369,6 +402,13 @@ def parse_llm_response(raw_text: str) -> dict[str, str]:
 CRITIQUE_PROMPT = """You are a senior risk analyst reviewing a junior advisor's portfolio 
 explanation for accuracy and completeness. 
 
+IMPORTANT DEFINITIONS — use these exact formulas when checking maths:
+- post_crash_value = sum of (allocation% × total_value × (1 + crash%)) for each asset
+- runway_months = TOTAL post_crash_value ÷ monthly_expenses
+  (runway uses the ENTIRE post-crash portfolio value, NOT just liquid assets)
+- ruin_test = PASS if runway_months > 12, else FAIL
+- risk_score per asset = allocation_pct × abs(crash_pct)
+
 You MUST respond ONLY with a valid JSON object (no markdown fences, no extra text):
 
 {
@@ -406,22 +446,34 @@ def critique_explanation(
             f"expected crash: {asset['expected_crash_pct']}%\n"
         )
 
+    # Inject pre-computed verified numbers so the critique checks against
+    # the correct values, not its own potentially-wrong arithmetic.
+    metrics = _compute_metrics_for_prompt(portfolio)
+
     user_prompt = f"""ORIGINAL PORTFOLIO:
 - Total value: INR {portfolio.get('total_value_inr', 0):,}
 - Monthly expenses: INR {portfolio.get('monthly_expenses_inr', 0):,}
 - Assets:
 {assets_text}
+VERIFIED PRE-COMPUTED METRICS (these are mathematically correct — use them as ground truth):
+- Post-crash value (severe): INR {metrics['severe_post_crash']:,.0f}
+- Loss percentage:           {metrics['severe_loss_pct']}%
+- Runway after crash:        {metrics['severe_runway']} months  (= total post-crash ÷ monthly expenses)
+- Ruin test result:          {metrics['ruin_test']}
+- Highest-risk asset:        {metrics['largest_risk_asset']} (risk score {metrics['largest_risk_score']:.0f})
+- Concentration warning:     {'YES' if metrics['concentration_warning'] else 'No'}
+
 ADVISOR'S EXPLANATION:
 - Risk Summary: {explanation['risk_summary']}
 - Doing Well: {explanation['doing_well']}
 - Should Change: {explanation['should_change']}
 - Verdict: {explanation['verdict']}
 
-Review this explanation for accuracy. Is the math right? Is the verdict appropriate?
-Are the recommendations sound? Respond with the JSON as instructed."""
+Review this explanation for accuracy using the verified metrics above as ground truth.
+Respond with the JSON as instructed."""
 
     logger.info("Calling Gemini API for critique (bonus)...")
-    raw_critique = call_gemini(CRITIQUE_PROMPT, user_prompt, api_key)
+    raw_critique = call_gemini(CRITIQUE_PROMPT, user_prompt, api_key, max_tokens=4096)
 
     return parse_json_response(raw_critique)
 

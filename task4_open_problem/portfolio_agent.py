@@ -36,6 +36,7 @@ import sys
 import io
 import os
 import json
+import time
 import logging
 from typing import Any
 from datetime import datetime, timezone, timedelta
@@ -290,44 +291,150 @@ def create_agent(api_key: str):
     """
     Create a Gemini client and chat session with the agent persona.
 
-    Uses the new google.genai SDK (v1.x). Returns a tuple of (client, chat)
-    so the client can be reused if the chat needs to be reset.
+    Tries multiple models with exponential backoff on 429 (rate limit).
+    Returns a tuple of (client, chat).
     """
     client = genai.Client(api_key=api_key)
-    chat = client.chats.create(
-        model="gemini-2.0-flash",
-        config=genai_types.GenerateContentConfig(
-            system_instruction=AGENT_SYSTEM_PROMPT,
-            max_output_tokens=1024,
-        ),
-    )
-    return client, chat
+
+    models_to_try = [
+        "gemini-2.5-flash",       # Works — try this first
+        "gemini-2.0-flash",       # Fallback
+        "gemini-2.0-flash-lite",  # Last resort
+    ]
+    MAX_RETRIES_ON_429 = 3
+    BACKOFF_SECONDS = [10, 20, 30]
+
+    last_error = None
+    for model_name in models_to_try:
+        for attempt in range(MAX_RETRIES_ON_429):
+            try:
+                chat = client.chats.create(
+                    model=model_name,
+                    config=genai_types.GenerateContentConfig(
+                        system_instruction=AGENT_SYSTEM_PROMPT,
+                        max_output_tokens=4096,
+                    ),
+                )
+                logger.info(f"Agent created with model: {model_name}")
+                return client, chat
+            except Exception as e:
+                last_error = e
+                err_str = str(e)
+                if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                    wait = BACKOFF_SECONDS[attempt]
+                    logger.warning(f"{model_name} rate-limited. Waiting {wait}s...")
+                    time.sleep(wait)
+                    continue
+                elif "404" in err_str or "NOT_FOUND" in err_str:
+                    logger.warning(f"{model_name} not found (404). Trying next...")
+                    break
+                else:
+                    logger.warning(f"{model_name} failed: {e}. Trying next...")
+                    break
+        else:
+            logger.warning(f"{model_name} still rate-limited after retries. Trying next model.")
+
+    raise RuntimeError(
+        f"All Gemini models failed. Last error: {last_error}\n"
+        f"Tip: Wait 60 seconds and try again — free-tier quota resets per minute."
+    ) from last_error
 
 
 def ask_agent(chat_tuple, question: str, grounding_context: str) -> str:
     """
     Send a question to the agent, grounded in computed portfolio facts.
 
-    The grounding context is prepended to every message so the LLM
-    always has the real numbers available.
+    Handles 429 rate limits gracefully:
+    - Extracts the exact retry delay from the error message
+    - Waits that long and retries the same model (for per-minute limits)
+    - If daily quota is hit on this model, falls back to another model
+      by creating a fresh chat and replying from there
 
     Args:
         chat_tuple: (client, chat) tuple returned by create_agent.
         question: The user's natural language question.
         grounding_context: Pre-computed portfolio facts to ground the response.
     """
-    _, chat = chat_tuple
+    import re
+
+    client, chat = chat_tuple
+
     grounded_prompt = f"""{grounding_context}
 
 USER QUESTION: {question}
 
 Respond based on the computed facts above. Be specific and reference real numbers."""
 
-    try:
-        response = chat.send_message(grounded_prompt)
-        return response.text
-    except Exception as e:
-        return f"[Error communicating with AI: {type(e).__name__}: {e}]"
+    MAX_RETRIES = 3
+    FALLBACK_MODELS = ["gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-2.5-flash"]
+
+    def _extract_wait_seconds(err_str: str) -> int:
+        """Pull 'retry in Xs' from the error message, default 30s."""
+        match = re.search(r'retry[^\d]*(\d+(?:\.\d+)?)\s*s', err_str, re.IGNORECASE)
+        if match:
+            return min(int(float(match.group(1))) + 2, 60)
+        return 30
+
+    def _is_daily_quota(err_str: str) -> bool:
+        return "PerDay" in err_str or "per_day" in err_str.lower()
+
+    # ── Attempt with current chat ─────────────────────────────────────
+    for attempt in range(MAX_RETRIES):
+        try:
+            response = chat.send_message(grounded_prompt)
+            return response.text
+        except Exception as e:
+            err_str = str(e)
+            is_rate_limit = "429" in err_str or "RESOURCE_EXHAUSTED" in err_str
+
+            if not is_rate_limit:
+                return f"[AI error: {e}]"
+
+            if _is_daily_quota(err_str):
+                # Daily quota hit — stop retrying this model, go to fallback
+                break
+
+            # Per-minute limit — wait the exact time the API tells us, then retry
+            wait = _extract_wait_seconds(err_str)
+            print(f"\n  ⏳ Rate limited. Waiting {wait}s before retry {attempt+1}/{MAX_RETRIES}...\n")
+            time.sleep(wait)
+
+    # ── Daily quota hit — try fallback models ─────────────────────────
+    print("\n  ⚠️  Daily quota reached on primary model. Switching to fallback...\n")
+    for model_name in FALLBACK_MODELS:
+        for attempt in range(MAX_RETRIES):
+            try:
+                fallback_chat = client.chats.create(
+                    model=model_name,
+                    config=genai_types.GenerateContentConfig(
+                        system_instruction=AGENT_SYSTEM_PROMPT,
+                        max_output_tokens=4096,
+                    ),
+                )
+                response = fallback_chat.send_message(grounded_prompt)
+                # Update the chat in the tuple for future calls
+                chat_tuple[1] if False else None  # chat_tuple is immutable; caller manages state
+                print(f"  [Now using: {model_name}]\n")
+                return response.text
+            except Exception as e:
+                err_str = str(e)
+                if "404" in err_str or "NOT_FOUND" in err_str:
+                    break  # model unavailable, try next
+                if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                    if _is_daily_quota(err_str):
+                        break  # daily limit on this model too, try next
+                    wait = _extract_wait_seconds(err_str)
+                    print(f"  ⏳ {model_name} rate limited. Waiting {wait}s...\n")
+                    time.sleep(wait)
+                    continue
+                break  # unknown error, try next model
+
+    return (
+        "  [All models quota-exceeded for today on the free tier.]\n"
+        "  Your daily limit (20 req/day on free tier) is used up.\n"
+        "  Wait until midnight Pacific Time or use /risk, /scenario, /whatif\n"
+        "  — those commands work without any API calls."
+    )
 
 
 # ==============================================
@@ -613,6 +720,9 @@ def whatif_scenario(portfolio: dict, asset_name: str, new_pct: float) -> None:
           f" {before['temperature']:>14}"
           f" {after['temperature']:>14}")
     print(f"  {'=' * 62}\n")
+
+
+def run_conversation(api_key: str) -> None:
     """Main conversation loop."""
     print_banner()
 
